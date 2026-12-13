@@ -1,13 +1,19 @@
 # GitHub Read-Only MCP Server
 
-A small Model Context Protocol (MCP) server that lets Claude look up public GitHub information. Ask Claude a question about a repository, and it calls this server to fetch the answer from GitHub.
+[![CI](https://github.com/AbenezerYBekele/github-mcp-server/actions/workflows/ci.yml/badge.svg)](https://github.com/AbenezerYBekele/github-mcp-server/actions/workflows/ci.yml)
+
+A small [Model Context Protocol](https://modelcontextprotocol.io) (MCP) server that lets Claude look up public GitHub information. Ask Claude a question about a repository, and it calls this server to fetch the answer from GitHub. Built with Python, [FastMCP](https://github.com/modelcontextprotocol/python-sdk) and `httpx`.
 
 ## What it does
 
 The server exposes two read-only tools:
 
-- **`get_repo_info(owner, repo)`** returns a repository's name, star count, open issue count, and URL.
-- **`list_open_issues(owner, repo, limit=5)`** returns the latest open issues, skipping pull requests. `limit` is capped at 20.
+| Tool | Arguments | Returns |
+| --- | --- | --- |
+| `get_repo_info` | `owner`, `repo` | `name`, `stars`, `open_issues_and_prs`, `url` |
+| `list_open_issues` | `owner`, `repo`, `limit` (1–20, default 5) | list of `{number, title, url}`, pull requests excluded |
+
+GitHub's `open_issues_count` includes open pull requests, hence the field name `open_issues_and_prs`. `list_open_issues` pages through results (up to 5 pages of 50) so filtering out PRs doesn't shrink the list below `limit`.
 
 Example question to Claude: *"What open issues does anthropics/anthropic-sdk-python have?"*
 
@@ -15,13 +21,17 @@ Example question to Claude: *"What open issues does anthropics/anthropic-sdk-pyt
 
 - **Read-only.** The server only sends GET requests. It cannot create, edit, or close anything on GitHub.
 - **Secrets stay out of code.** The GitHub token is read from the `GITHUB_TOKEN` environment variable. It is never hardcoded or baked into the Docker image.
-- **Retries with backoff.** Timeouts and server errors are retried up to three times, waiting 1 second and then 2 seconds between attempts.
+- **Async I/O.** One shared `httpx.AsyncClient` reuses connections across calls.
+- **Retries with backoff.** Timeouts, connection errors and 5xx responses are retried up to three times, waiting 1 second and then 2 seconds. Client errors (401, 404, other 403s) fail fast with a clear message instead of being retried.
+- **Rate limits.** `Retry-After` and `X-RateLimit-Reset` are honored. Short waits (10 seconds or less) are slept through; longer ones are reported with the reset time. Unauthenticated requests are limited to 60/hour, so set `GITHUB_TOKEN` for 5,000/hour.
+- **Input validation.** `owner` and `repo` are checked against GitHub's naming rules before they go into a URL.
 - **Clear errors.** A missing repo returns a "Not found" message instead of a stack trace.
-- **Containerized.** Docker makes the server run the same way on any machine.
+- **Logging goes to stderr.** stdout is reserved for the stdio MCP protocol.
+- **Containerized.** Docker makes the server run the same way on any machine, as a non-root user.
 
 ## Requirements
 
-- Python 3.12 (for local runs)
+- Python 3.10+ (for local runs)
 - Docker Desktop (for container runs)
 - A GitHub fine-grained personal access token. Public repository reads need no permissions, so create the token with none selected.
 - Claude Desktop (to use the tools from chat)
@@ -30,34 +40,40 @@ Example question to Claude: *"What open issues does anthropics/anthropic-sdk-pyt
 
 ```
 github-mcp-server/
-├── server.py          # MCP server and tool definitions
-├── requirements.txt   # Python dependencies
-├── Dockerfile         # Container build
-└── .gitignore         # Keeps .env and cache files out of git
+├── server.py              # MCP server and tool definitions
+├── tests/test_server.py   # Offline tests (mocked GitHub API)
+├── requirements.txt       # Runtime dependencies
+├── requirements-dev.txt   # Test and lint dependencies
+├── pyproject.toml         # pytest and ruff config
+├── Dockerfile             # Container build
+├── .github/workflows/     # CI
+└── .gitignore             # Keeps .env and cache files out of git
 ```
 
 ## Setup
 
-Install the dependencies:
-
 ```bash
+python -m venv .venv
+source .venv/bin/activate     # Windows: .venv\Scripts\activate
 pip install -r requirements.txt
 ```
 
+`requirements.txt` pins `mcp<2` because `server.py` uses the 1.x `FastMCP` API.
+
 ## Run locally
 
-Set your token and test a tool directly:
+The tools are async, so call them through `asyncio.run`. Set your token and test a tool directly:
 
 ```bash
 # macOS / Linux
 export GITHUB_TOKEN=your_token
-python -c "import server; print(server.get_repo_info('anthropics', 'anthropic-sdk-python'))"
+python -c "import asyncio, server; print(asyncio.run(server.get_repo_info('anthropics', 'anthropic-sdk-python')))"
 ```
 
 ```powershell
 # Windows PowerShell
 $env:GITHUB_TOKEN="your_token"
-python -c "import server; print(server.get_repo_info('anthropics', 'anthropic-sdk-python'))"
+python -c "import asyncio, server; print(asyncio.run(server.get_repo_info('anthropics', 'anthropic-sdk-python')))"
 ```
 
 ## Run with Docker
@@ -85,6 +101,20 @@ Add this to your Claude Desktop config file (`claude_desktop_config.json`), repl
 }
 ```
 
+To run without Docker, point `command` at your venv's Python and `args` at `server.py` instead:
+
+```json
+{
+  "mcpServers": {
+    "github-readonly": {
+      "command": "C:/path/to/github-mcp-server/.venv/Scripts/python.exe",
+      "args": ["C:/path/to/github-mcp-server/server.py"],
+      "env": { "GITHUB_TOKEN": "your_token" }
+    }
+  }
+}
+```
+
 Config file locations:
 - **Windows:** `%APPDATA%\Claude\claude_desktop_config.json`
 - **macOS:** `~/Library/Application Support/Claude/claude_desktop_config.json`
@@ -99,9 +129,17 @@ Ask Claude:
 - *"What open issues does anthropics/anthropic-sdk-python have? Show 3."*
 - *"Get the info for fake-owner/fake-repo."* (should report "Not found")
 
+## Development
+
+```bash
+pip install -r requirements-dev.txt
+pytest
+ruff check .
+```
+
+Tests mock the GitHub API with `httpx.MockTransport`, so they run offline and cover the success path, retry/backoff, rate limiting, fail-fast errors, input validation, PR filtering, pagination and limit clamping. CI runs them on Python 3.10, 3.12 and 3.13 and builds the Docker image.
+
 ## Next steps
 
 - Cache responses to reduce repeated API calls.
-- Honor GitHub's `Retry-After` header on rate-limit responses.
 - Add a dry-run mode before any write tools are considered.
-- Add pytest tests with mocked HTTP responses.
