@@ -27,3 +27,4 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: docker build -t github-mcp-server .
+      - run: docker run --rm --entrypoint python github-mcp-server -c "import server, pipeline.__main__"
