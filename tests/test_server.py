@@ -3,6 +3,7 @@ import asyncio
 import httpx
 import pytest
 
+import github_client
 import server
 
 
@@ -29,8 +30,8 @@ def mock_github(monkeypatch):
             calls.append(request)
             return handler(request, len(calls))
 
-        client = httpx.AsyncClient(base_url=server.API, transport=httpx.MockTransport(wrapped))
-        monkeypatch.setattr(server, "_client", client)
+        client = httpx.AsyncClient(base_url=github_client.API, transport=httpx.MockTransport(wrapped))
+        monkeypatch.setattr(github_client, "_client", client)
         return calls
 
     return install
@@ -66,7 +67,7 @@ async def test_get_repo_info(mock_github):
 
 async def test_not_found_is_not_retried(mock_github):
     calls = mock_github(lambda req, n: httpx.Response(404))
-    with pytest.raises(server.GitHubError, match="Not found") as exc:
+    with pytest.raises(github_client.GitHubError, match="Not found") as exc:
         await server.get_repo_info("octocat", "nope")
     assert exc.value.status == 404
     assert len(calls) == 1
@@ -93,7 +94,7 @@ async def test_retries_5xx_then_succeeds(mock_github, no_sleep):
 
 async def test_gives_up_after_max_attempts(mock_github):
     calls = mock_github(lambda req, n: httpx.Response(500))
-    with pytest.raises(server.GitHubError, match="failed after 3 attempts"):
+    with pytest.raises(github_client.GitHubError, match="failed after 3 attempts"):
         await server.get_repo_info("octocat", "hello")
     assert len(calls) == 3
 
@@ -111,7 +112,7 @@ async def test_retries_network_errors(mock_github):
 
 async def test_unauthorized_fails_fast(mock_github):
     calls = mock_github(lambda req, n: httpx.Response(401))
-    with pytest.raises(server.GitHubError, match="GITHUB_TOKEN"):
+    with pytest.raises(github_client.GitHubError, match="GITHUB_TOKEN"):
         await server.get_repo_info("octocat", "hello")
     assert len(calls) == 1
 
@@ -119,7 +120,7 @@ async def test_unauthorized_fails_fast(mock_github):
 async def test_long_rate_limit_is_reported_not_slept(mock_github, no_sleep, monkeypatch):
     monkeypatch.delenv("GITHUB_TOKEN", raising=False)
     calls = mock_github(lambda req, n: httpx.Response(403, headers={"retry-after": "3000"}))
-    with pytest.raises(server.GitHubError, match="rate limit") as exc:
+    with pytest.raises(github_client.GitHubError, match="rate limit") as exc:
         await server.get_repo_info("octocat", "hello")
     assert "GITHUB_TOKEN" in str(exc.value)
     assert len(calls) == 1
@@ -137,7 +138,7 @@ async def test_short_rate_limit_is_waited_out(mock_github, no_sleep):
 
 async def test_plain_403_fails_fast(mock_github):
     calls = mock_github(lambda req, n: httpx.Response(403))
-    with pytest.raises(server.GitHubError, match="403"):
+    with pytest.raises(github_client.GitHubError, match="403"):
         await server.get_repo_info("octocat", "hello")
     assert len(calls) == 1
 

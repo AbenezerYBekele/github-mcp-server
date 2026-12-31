@@ -1,122 +1,26 @@
 """Read-only GitHub MCP server.
 
-Exposes two tools over stdio so an MCP client (e.g. Claude Desktop) can look up
-public GitHub repositories and their open issues.
+Exposes tools over stdio so an MCP client (e.g. Claude Desktop) can look up
+public GitHub repositories live, and query the metrics built by `pipeline`.
 
 Note: stdio MCP uses stdout for protocol traffic, so all logging goes to stderr.
 """
 
-import asyncio
 import logging
-import os
-import re
-import time
-from typing import Any
 
-import httpx
 from mcp.server.fastmcp import FastMCP
 
-API = "https://api.github.com"
-MAX_ATTEMPTS = 3
-MAX_RATE_LIMIT_WAIT = 10  # seconds; longer waits are reported instead of slept through
+from github_client import get, validate_repo
+from pipeline import warehouse
+
 PAGE_SIZE = 50
 MAX_PAGES = 5  # bounds API calls when many of the first pages are pull requests
 MAX_LIMIT = 20
-
-OWNER_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$")
-REPO_RE = re.compile(r"^[A-Za-z0-9._-]{1,100}$")
+MAX_WEEKS = 104
 
 logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
-log = logging.getLogger("github-mcp")
 
 mcp = FastMCP("github-readonly")
-
-
-class GitHubError(Exception):
-    """A GitHub API failure with a message safe to show to the model/user."""
-
-    def __init__(self, message: str, status: int | None = None):
-        super().__init__(message)
-        self.status = status
-
-
-_client: httpx.AsyncClient | None = None
-
-
-def _get_client() -> httpx.AsyncClient:
-    """Return a shared client so TCP/TLS connections are reused across calls."""
-    global _client
-    if _client is None:
-        headers = {"Accept": "application/vnd.github+json"}
-        token = os.environ.get("GITHUB_TOKEN")
-        if token:
-            headers["Authorization"] = f"Bearer {token}"
-        _client = httpx.AsyncClient(base_url=API, headers=headers, timeout=10)
-    return _client
-
-
-def _validate(owner: str, repo: str) -> None:
-    if not OWNER_RE.match(owner) or not REPO_RE.match(repo) or repo in {".", ".."}:
-        raise ValueError(f"Invalid owner/repo: {owner!r}/{repo!r}")
-
-
-def _rate_limit_wait(r: httpx.Response) -> float | None:
-    """Seconds until the rate limit resets, or None if this isn't a rate limit."""
-    if r.status_code not in (403, 429):
-        return None
-    if "retry-after" in r.headers:
-        try:
-            return float(r.headers["retry-after"])
-        except ValueError:
-            return None
-    if r.headers.get("x-ratelimit-remaining") == "0":
-        reset = r.headers.get("x-ratelimit-reset")
-        if reset and reset.isdigit():
-            return max(0.0, int(reset) - time.time())
-    return None
-
-
-async def get(path: str, params: dict[str, Any] | None = None) -> Any:
-    """GET a GitHub API path and return the decoded JSON.
-
-    Fails fast on client errors (bad token, not found, forbidden). Retries with
-    exponential backoff on timeouts, connection errors and 5xx responses, and
-    waits out short rate-limit windows.
-    """
-    client = _get_client()
-    last_error = "unknown error"
-
-    for attempt in range(MAX_ATTEMPTS):
-        try:
-            r = await client.get(path, params=params)
-        except httpx.TransportError as e:  # timeouts, connection resets, DNS, ...
-            last_error = f"network error: {type(e).__name__}"
-        else:
-            if r.status_code == 200:
-                return r.json()
-            if r.status_code == 404:
-                raise GitHubError(f"Not found: {path}", 404)
-            if r.status_code == 401:
-                raise GitHubError("GitHub rejected the token (401); check GITHUB_TOKEN", 401)
-
-            wait = _rate_limit_wait(r)
-            if wait is not None:
-                if wait > MAX_RATE_LIMIT_WAIT or attempt == MAX_ATTEMPTS - 1:
-                    hint = "" if os.environ.get("GITHUB_TOKEN") else " Set GITHUB_TOKEN for a higher limit."
-                    raise GitHubError(f"GitHub rate limit hit; resets in {int(wait)}s.{hint}", r.status_code)
-                log.warning("rate limited; sleeping %.1fs", wait)
-                await asyncio.sleep(wait)
-                continue
-            if r.status_code < 500:
-                raise GitHubError(f"GitHub returned {r.status_code} for {path}", r.status_code)
-            last_error = f"GitHub returned {r.status_code}"
-
-        if attempt < MAX_ATTEMPTS - 1:
-            delay = 2**attempt  # 1s, then 2s
-            log.warning("%s (attempt %d/%d); retrying in %ds", last_error, attempt + 1, MAX_ATTEMPTS, delay)
-            await asyncio.sleep(delay)
-
-    raise GitHubError(f"GitHub request failed after {MAX_ATTEMPTS} attempts: {last_error}")
 
 
 @mcp.tool()
@@ -126,7 +30,7 @@ async def get_repo_info(owner: str, repo: str) -> dict:
     `open_issues_and_prs` is GitHub's `open_issues_count`, which counts open
     pull requests as well as issues; use list_open_issues to see only issues.
     """
-    _validate(owner, repo)
+    validate_repo(owner, repo)
     d = await get(f"/repos/{owner}/{repo}")
     return {
         "name": d["full_name"],
@@ -139,7 +43,7 @@ async def get_repo_info(owner: str, repo: str) -> dict:
 @mcp.tool()
 async def list_open_issues(owner: str, repo: str, limit: int = 5) -> list[dict]:
     """List open issues (not pull requests) in a public GitHub repo, max 20."""
-    _validate(owner, repo)
+    validate_repo(owner, repo)
     limit = max(1, min(limit, MAX_LIMIT))
     issues: list[dict] = []
 
@@ -159,6 +63,68 @@ async def list_open_issues(owner: str, repo: str, limit: int = 5) -> list[dict]:
         if len(items) < PAGE_SIZE:
             break
     return issues
+
+
+@mcp.tool()
+def get_repo_metrics(owner: str, repo: str) -> dict:
+    """Get issue and pull request health metrics for a repo loaded by the pipeline.
+
+    Reads the local warehouse, not the live API: `data_as_of` says how fresh it
+    is. The `_90d` metrics cover the 90 days before that date.
+    """
+    validate_repo(owner, repo)
+    rows = warehouse.query(
+        """
+        SELECT
+            r.full_name AS name,
+            r.snapshot_date AS data_as_of,
+            r.stars,
+            count(*) FILTER (WHERE NOT i.is_pull_request AND i.state = 'open') AS open_issues,
+            count(*) FILTER (WHERE i.is_pull_request AND i.state = 'open') AS open_prs,
+            count(*) FILTER (WHERE NOT i.is_pull_request AND i.created_at >= r.snapshot_date - 90) AS issues_opened_90d,
+            count(*) FILTER (WHERE NOT i.is_pull_request AND i.closed_at >= r.snapshot_date - 90) AS issues_closed_90d,
+            count(*) FILTER (WHERE i.merged_at >= r.snapshot_date - 90) AS prs_merged_90d,
+            round(median(i.days_to_close) FILTER (
+                WHERE NOT i.is_pull_request AND i.closed_at >= r.snapshot_date - 90
+            ), 2) AS median_days_to_close_issue_90d
+        FROM marts.dim_repo r
+        LEFT JOIN marts.fct_issues i USING (repo_id)
+        WHERE lower(r.full_name) = lower(?)
+        GROUP BY ALL
+        """,
+        [f"{owner}/{repo}"],
+    )
+    if not rows:
+        raise warehouse.WarehouseError(_not_loaded(owner, repo))
+    return rows[0]
+
+
+@mcp.tool()
+def get_weekly_activity(owner: str, repo: str, weeks: int = 12) -> list[dict]:
+    """Get weekly issue/PR activity for a repo loaded by the pipeline, newest first, max 104 weeks.
+
+    Weeks start on Monday (UTC). `is_partial_week` marks a week that had not
+    finished when the data was loaded, so don't compare it with full weeks.
+    """
+    validate_repo(owner, repo)
+    name = f"{owner}/{repo}"
+    if not warehouse.query("SELECT 1 AS found FROM marts.dim_repo WHERE lower(full_name) = lower(?)", [name]):
+        raise warehouse.WarehouseError(_not_loaded(owner, repo))
+    return warehouse.query(
+        """
+        SELECT w.* EXCLUDE (repo_id)
+        FROM marts.mart_repo_weekly w
+        JOIN marts.dim_repo r USING (repo_id)
+        WHERE lower(r.full_name) = lower(?)
+        ORDER BY w.week_start DESC
+        LIMIT ?
+        """,
+        [name, max(1, min(weeks, MAX_WEEKS))],
+    )
+
+
+def _not_loaded(owner: str, repo: str) -> str:
+    return f"{owner}/{repo} is not in the warehouse; load it with: python -m pipeline {owner}/{repo}"
 
 
 if __name__ == "__main__":
